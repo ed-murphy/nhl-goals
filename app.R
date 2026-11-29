@@ -18,8 +18,34 @@ PRIOR_GAMES <- 8
 MAX_GOALS_PROB <- 15
 MIN_TEAM_GAMES_FOR_MODEL <- 20
 CACHING_DAYS <- 90
-MIN_EDGE_FOR_PICK <- 0.03
 MAX_NB_BLEND_WEIGHT <- 0.70
+
+# --- Edge finding -------------------------------------------------------
+# A pick is only made when the bet has positive expected value at the
+# actual price offered (vig included), not merely when P(over) != P(under).
+MIN_EV_FOR_PICK <- 0.02          # require >= 2% expected return per unit staked
+DEFAULT_AMERICAN_PRICE <- -110   # assumed price when a feed gives a line but no odds
+# How much to trust the model vs. the de-vigged market when forming the final
+# probability. Sportsbook totals are sharp; a raw team model disagrees with them
+# mostly through noise. This prior is updated from the prediction log once
+# enough graded games exist (see estimate_model_market_weight()).
+DEFAULT_MODEL_MARKET_WEIGHT <- 0.35
+MODEL_WEIGHT_PRIOR_SD <- 0.15    # uncertainty of that prior (normal prior on the weight)
+MIN_MODEL_MARKET_WEIGHT <- 0.10
+MAX_MODEL_MARKET_WEIGHT <- 0.60
+# Restrict line shopping to books you can actually bet (Odds API keys, e.g.
+# c("fanduel", "draftkings")). Empty = consider every book returned.
+BETTABLE_BOOKS <- character(0)
+
+# --- Overtime handling --------------------------------------------------
+# Games tied after regulation always add exactly one goal (OT winner or
+# shootout winner), which stacks probability on odd totals. Independent
+# Poisson/NB under-predicts regulation ties, so the tie rate is inflated by a
+# factor estimated from data, shrunk toward this prior.
+PRIOR_TIE_INFLATION <- 1.12
+TIE_INFLATION_PRIOR_GAMES <- 300
+MIN_TIE_INFLATION <- 0.85
+MAX_TIE_INFLATION <- 1.40
 HISTORY_DAYS <- 90
 SCHEDULE_INITIAL_LOOKAHEAD_DAYS <- 7
 SCHEDULE_MAX_LOOKAHEAD_DAYS <- 45
@@ -79,6 +105,111 @@ parse_total_from_text <- function(x) {
   vals[1]
 }
 
+unwrap_singleton <- function(x) {
+  while (is.list(x) && !is.data.frame(x) && length(x) == 1 && is.null(names(x))) {
+    x <- x[[1]]
+  }
+  x
+}
+
+# Safely read a (possibly nested) field from a list / 1-row data.frame.
+pluck_first <- function(x, ...) {
+  path <- c(...)
+  for (nm in path) {
+    x <- unwrap_singleton(x)
+    if (is.null(x)) return(NULL)
+    if (is.data.frame(x)) {
+      if (!nm %in% names(x) || nrow(x) == 0) return(NULL)
+      x <- x[[nm]]
+      if (!is.data.frame(x) && length(x) > 0) x <- x[[1]]
+    } else if (is.list(x)) {
+      x <- x[[nm]]
+    } else {
+      return(NULL)
+    }
+  }
+  x <- unwrap_singleton(x)
+  if (is.null(x) || length(x) == 0) return(NULL)
+  x
+}
+
+# ESPN event status. With fromJSON(flatten = FALSE), `events$status` is a nested
+# data.frame column (clock, period, type{completed, state, detail, ...}); with
+# other parse paths it can be a list. Handle both.
+get_event_status <- function(game) {
+  st <- game$status
+  if (is.list(st) && !is.data.frame(st)) st <- unwrap_singleton(st)
+
+  as_scalar <- function(v, cast) {
+    if (is.null(v) || length(v) == 0) return(cast(NA))
+    suppressWarnings(cast(v[[1]]))
+  }
+
+  completed <- as_scalar(
+    pluck_first(st, "type", "completed") %||% (if (is.data.frame(st)) st[["type.completed"]]),
+    as.logical
+  )
+  state <- as_scalar(
+    pluck_first(st, "type", "state") %||% (if (is.data.frame(st)) st[["type.state"]]),
+    as.character
+  )
+  description <- as_scalar(
+    pluck_first(st, "type", "description") %||% (if (is.data.frame(st)) st[["type.description"]]),
+    as.character
+  )
+  detail <- as_scalar(
+    pluck_first(st, "type", "detail") %||% pluck_first(st, "type", "shortDetail") %||%
+      (if (is.data.frame(st)) st[["type.detail"]] %||% st[["type.shortDetail"]]),
+    as.character
+  )
+  period <- as_scalar(pluck_first(st, "period"), as.numeric)
+
+  list(
+    completed = completed,
+    state = state,
+    description = description,
+    detail = detail,
+    period = period
+  )
+}
+
+# A game went past regulation if ESPN reports a 4th+ period, an OT/SO final,
+# or any team has more than three period line scores.
+detect_overtime <- function(status_info, competitors) {
+  if (is.finite(status_info$period) && status_info$period > 3) return(TRUE)
+  detail <- status_info$detail
+  if (!is.na(detail) && grepl("\\b(OT|SO|[0-9]OT)\\b", detail, ignore.case = FALSE)) return(TRUE)
+
+  if (is.data.frame(competitors) && "linescores" %in% names(competitors)) {
+    n_periods <- vapply(competitors$linescores, function(ls) {
+      ls <- unwrap_singleton(ls)
+      if (is.data.frame(ls)) nrow(ls) else if (is.list(ls)) length(ls) else 0L
+    }, numeric(1))
+    if (length(n_periods) > 0 && any(n_periods > 3)) return(TRUE)
+  }
+  FALSE
+}
+
+# Over/under prices posted alongside the ESPN total (if present).
+extract_espn_total_prices <- function(comp) {
+  odds_obj <- unwrap_singleton(comp$odds)
+  out <- list(over_price = NA_real_, under_price = NA_real_, provider = NA_character_)
+  if (is.null(odds_obj)) return(out)
+
+  num <- function(v) {
+    if (is.null(v) || length(v) == 0) return(NA_real_)
+    v <- suppressWarnings(as.numeric(gsub("[^0-9.+-]", "", as.character(v[[1]]))))
+    if (is.finite(v) && abs(v) >= 100) v else NA_real_
+  }
+  out$over_price <- num(pluck_first(odds_obj, "overOdds") %||%
+    pluck_first(odds_obj, "total", "over", "close", "odds"))
+  out$under_price <- num(pluck_first(odds_obj, "underOdds") %||%
+    pluck_first(odds_obj, "total", "under", "close", "odds"))
+  provider <- pluck_first(odds_obj, "provider", "name")
+  if (!is.null(provider)) out$provider <- as.character(provider[[1]])
+  out
+}
+
 extract_vegas_total_from_comp <- function(comp) {
   parse_total_candidate <- function(candidate) {
     if (is.null(candidate) || length(candidate) == 0) return(NA_real_)
@@ -100,7 +231,9 @@ extract_vegas_total_from_comp <- function(comp) {
     }
   }
 
-  odds_obj <- comp$odds
+  # With fromJSON(flatten = FALSE) `comp$odds` is a list column: an unnamed
+  # list wrapping the provider data.frame. Unwrap it before looking up fields.
+  odds_obj <- unwrap_singleton(comp$odds)
   if (is.null(odds_obj)) return(NA_real_)
 
   if (is.data.frame(odds_obj) && nrow(odds_obj) > 0) {
@@ -148,21 +281,8 @@ extract_games_from_json <- function(js) {
 
   map_dfr(seq_len(nrow(events)), function(i) {
     game <- events[i, , drop = FALSE]
-    status_obj <- game$status[[1]]
-    
-    completed_raw <- NULL
-    
-    if (is.list(status_obj) && !is.data.frame(status_obj) && !is.null(status_obj$type)) {
-      completed_raw <- status_obj$type$completed
-    } else if (is.data.frame(status_obj)) {
-      completed_raw <- status_obj[["type.completed"]] %||% status_obj[["completed"]]
-    }
-    
-    completed <- completed_raw %||% FALSE
-    
-    completed <- as.logical(completed)[1]
-    
-    if (is.na(completed)) completed <- FALSE
+    status_info <- get_event_status(game)
+    completed <- isTRUE(status_info$completed)
 
     if (is.null(game$competitions) || length(game$competitions) == 0) return(NULL)
     comp <- game$competitions[[1]]
@@ -188,13 +308,25 @@ extract_games_from_json <- function(js) {
       if (!(is_past_date && plausible_final)) return(NULL)
     }
 
+    # Regulation score: an OT/SO game was tied after 60 minutes and the winner
+    # was credited exactly one extra goal.
+    went_ot <- detect_overtime(status_info, competitors)
+    home_reg <- home_score
+    away_reg <- away_score
+    if (went_ot && is.finite(home_score) && is.finite(away_score) && home_score != away_score) {
+      if (home_score > away_score) home_reg <- home_score - 1 else away_reg <- away_score - 1
+    }
+
     data.frame(
       game_id = as.character(game$id[[1]] %||% NA),
       date = game_date,
-      home_team = home_team_name,
-      away_team = away_team_name,
-      home_goals = home_score,
-      away_goals = away_score,
+      home_team = home_team_name[[1]],
+      away_team = away_team_name[[1]],
+      home_goals = home_score[[1]],
+      away_goals = away_score[[1]],
+      went_ot = went_ot,
+      home_reg_goals = home_reg[[1]],
+      away_reg_goals = away_reg[[1]],
       stringsAsFactors = FALSE
     )
   })
@@ -204,29 +336,6 @@ extract_schedule_from_json <- function(js) {
   events <- resolve_events_frame(js$events) %||% resolve_events_frame(js)
   if (is.null(events) || !is.data.frame(events) || nrow(events) == 0) {
     return(NULL)
-  }
-
-  get_status_field <- function(status_obj, nested_name, flat_name, default = NA) {
-    if (is.null(status_obj)) return(default)
-
-    # Sometimes ESPN returns nested `status$type`, sometimes flattened `type.*` columns.
-    if (is.list(status_obj) && !is.data.frame(status_obj) && !is.null(status_obj$type)) {
-      value <- status_obj$type[[nested_name]] %||% default
-      if (length(value) == 0) return(default)
-      return(value[[1]])
-    }
-
-    if (is.data.frame(status_obj)) {
-      value <- status_obj[[flat_name]] %||% status_obj[[nested_name]] %||% default
-      if (length(value) == 0) return(default)
-      return(value[[1]])
-    }
-
-    if (is.atomic(status_obj) && length(status_obj) == 1 && !is.na(status_obj)) {
-      return(status_obj[[1]])
-    }
-
-    default
   }
 
   map_dfr(seq_len(nrow(events)), function(i) {
@@ -251,14 +360,13 @@ extract_schedule_from_json <- function(js) {
       game_date <- as.Date(start_local, tz = "America/New_York")
     }
 
-    status_obj <- game$status[[1]]
-    completed <- as.logical(get_status_field(status_obj, "completed", "type.completed", FALSE))
-    if (is.na(completed)) completed <- FALSE
-
-    state <- as.character(get_status_field(status_obj, "state", "type.state", NA_character_))
-    status_text <- as.character(get_status_field(status_obj, "description", "type.description", NA_character_))
+    status_info <- get_event_status(game)
+    completed <- isTRUE(status_info$completed)
+    state <- status_info$state
+    status_text <- status_info$description
 
     vegas_total <- extract_vegas_total_from_comp(comp)
+    espn_prices <- extract_espn_total_prices(comp)
 
     data.frame(
       game_id = as.character(game$id[[1]] %||% NA),
@@ -271,6 +379,9 @@ extract_schedule_from_json <- function(js) {
       state = state,
       status_text = status_text,
       vegas_total = vegas_total,
+      vegas_over_price = espn_prices$over_price,
+      vegas_under_price = espn_prices$under_price,
+      vegas_provider = espn_prices$provider,
       stringsAsFactors = FALSE
     )
   })
@@ -333,19 +444,7 @@ get_nhl_schedule_for_dates <- function(dates) {
 
   schedule_df <- bind_rows(all_schedule_list)
   if (is.null(schedule_df) || nrow(schedule_df) == 0) {
-    return(data.frame(
-      game_id = character(),
-      game_date = as.Date(character()),
-      start_time_utc = as.POSIXct(character()),
-      start_time_local = as.POSIXct(character()),
-      home_team = character(),
-      away_team = character(),
-      completed = logical(),
-      state = character(),
-      status_text = character(),
-      vegas_total = numeric(),
-      stringsAsFactors = FALSE
-    ))
+    return(empty_schedule_df())
   }
 
   schedule_df %>%
@@ -380,6 +479,23 @@ fetch_game_vegas_total <- function(game_id, game_date) {
   as.numeric(value[[1]])
 }
 
+american_to_prob <- function(price) {
+  price <- suppressWarnings(as.numeric(price))
+  ifelse(!is.finite(price) | abs(price) < 100, NA_real_,
+    ifelse(price < 0, (-price) / ((-price) + 100), 100 / (price + 100)))
+}
+
+american_to_decimal <- function(price) {
+  price <- suppressWarnings(as.numeric(price))
+  ifelse(!is.finite(price) | abs(price) < 100, NA_real_,
+    ifelse(price < 0, 1 + 100 / (-price), 1 + price / 100))
+}
+
+format_american <- function(price) {
+  price <- suppressWarnings(as.numeric(price))
+  ifelse(!is.finite(price), "n/a", ifelse(price > 0, paste0("+", round(price)), as.character(round(price))))
+}
+
 normalize_team_name <- function(team_name) {
   if (is.null(team_name) || length(team_name) == 0 || is.na(team_name[[1]])) return(NA_character_)
   value <- as.character(team_name[[1]])
@@ -392,7 +508,7 @@ normalize_team_name <- function(team_name) {
 }
 
 fetch_total_from_odds_api <- function(home_team, away_team, game_date, return_meta = FALSE) {
-  result <- list(total = NA_real_, reason = "unknown", book = NA_character_)
+  result <- list(total = NA_real_, reason = "unknown", book = NA_character_, quotes = data.frame())
 
   api_key <- Sys.getenv("ODDS_API_KEY", "")
   if (api_key == "") {
@@ -421,12 +537,6 @@ fetch_total_from_odds_api <- function(home_team, away_team, game_date, return_me
       return(list(ok = FALSE, status = status, body = NULL, reason = "invalid JSON response"))
     }
     list(ok = TRUE, status = status, body = body, reason = "ok")
-  }
-
-  american_to_prob <- function(price) {
-    if (!is.finite(price)) return(NA_real_)
-    if (price < 0) return((-price) / ((-price) + 100))
-    100 / (price + 100)
   }
 
   extract_total_quotes_from_bookmakers <- function(bookmakers) {
@@ -669,6 +779,7 @@ fetch_total_from_odds_api <- function(home_team, away_team, game_date, return_me
     picked <- pick_book_total(quotes)
     result$total <- picked$total
     result$book  <- picked$book
+    result$quotes <- quotes
     result$reason <- "ok (sport-level fallback)"
     return(if (return_meta) result else result$total)
   }
@@ -756,6 +867,7 @@ fetch_total_from_odds_api <- function(home_team, away_team, game_date, return_me
 
   result$total <- selected_total$total
   result$book <- selected_total$book
+  result$quotes <- quotes
   result$reason <- "ok"
   if (return_meta) return(result)
   result$total
@@ -803,6 +915,9 @@ empty_schedule_df <- function() {
     state = character(),
     status_text = character(),
     vegas_total = numeric(),
+    vegas_over_price = numeric(),
+    vegas_under_price = numeric(),
+    vegas_provider = character(),
     stringsAsFactors = FALSE
   )
 }
@@ -890,7 +1005,19 @@ DEFAULT_GAME <- if (nrow(UPCOMING_SCHEDULE) > 0) UPCOMING_SCHEDULE$game_id[1] el
 # PART 2: MODEL FUNCTIONS
 # ======================================================================
 
-build_stacked_games <- function(df) {
+# Regulation scores are only trusted when OT detection evidently worked
+# (roughly a fifth of NHL games go past regulation; ~0% means detection failed).
+has_regulation_data <- function(df) {
+  if (is.null(df) || nrow(df) == 0) return(FALSE)
+  if (!all(c("went_ot", "home_reg_goals", "away_reg_goals") %in% names(df))) return(FALSE)
+  mean(df$went_ot %in% TRUE) >= 0.05
+}
+
+build_stacked_games <- function(df, use_regulation = FALSE) {
+  if (use_regulation) {
+    df <- df %>%
+      dplyr::mutate(home_goals = home_reg_goals, away_goals = away_reg_goals)
+  }
   home_data <- df %>%
     dplyr::mutate(is_home = TRUE) %>%
     dplyr::select(
@@ -977,7 +1104,8 @@ build_count_model <- function(df) {
     stop("Input data frame is empty or NULL. Cannot train model.")
   }
 
-  stacked_df <- build_stacked_games(df)
+  use_regulation <- has_regulation_data(df)
+  stacked_df <- build_stacked_games(df, use_regulation = use_regulation)
   if (nrow(stacked_df) < MIN_TEAM_GAMES_FOR_MODEL) {
     stop(
       paste(
@@ -996,21 +1124,120 @@ build_count_model <- function(df) {
   strengths <- compute_team_strengths(stacked_df, weights = recency_weight)
 
   nb_model <- tryCatch(
-    MASS::glm.nb(
+    suppressWarnings(MASS::glm.nb(
       goals_scored ~ team + opponent + is_home,
       data = stacked_df,
       weights = recency_weight,
       control = glm.control(maxit = 100)
-    ),
+    )),
     error = function(e) NULL
   )
 
-  list(
+  # NHL goals are close to Poisson (often slightly under-dispersed), where
+  # glm.nb either fails or sends theta to infinity. Keep the team/opponent GLM
+  # either way: fall back to a Poisson GLM rather than dropping it.
+  theta <- if (!is.null(nb_model) && is.finite(nb_model$theta) && nb_model$theta < 1000) nb_model$theta else NA_real_
+  if (is.null(nb_model)) {
+    nb_model <- tryCatch(
+      suppressWarnings(stats::glm(
+        goals_scored ~ team + opponent + is_home,
+        data = stacked_df,
+        weights = recency_weight,
+        family = stats::poisson(),
+        control = glm.control(maxit = 100)
+      )),
+      error = function(e) NULL
+    )
+  }
+
+  model_obj <- list(
     nb_model = nb_model,
-    theta = if (!is.null(nb_model) && is.finite(nb_model$theta)) nb_model$theta else NA_real_,
-    strengths = strengths
+    theta = theta,
+    strengths = strengths,
+    use_regulation = use_regulation,
+    tie_inflation = 1,
+    ot_rate = if (use_regulation) mean(df$went_ot %in% TRUE) else NA_real_,
+    n_games = nrow(df)
+  )
+
+  if (use_regulation) {
+    model_obj$tie_inflation <- estimate_tie_inflation(model_obj, df)
+  }
+
+  model_obj
+}
+
+team_goal_pmf <- function(lambda, theta = NA_real_, goals = 0:MAX_GOALS_PROB) {
+  if (is.finite(theta) && theta > 0) {
+    dnbinom(goals, mu = lambda, size = theta)
+  } else {
+    dpois(goals, lambda)
+  }
+}
+
+# Regulation ties are more common than independent scoring implies (teams
+# protect a tie late; trailing teams pull the goalie, which also feeds the
+# empty-net tail). Measure observed / predicted regulation tie rate in the
+# training window, then shrink toward the prior.
+estimate_tie_inflation <- function(model_obj, df) {
+  games <- df %>%
+    dplyr::filter(is.finite(home_reg_goals), is.finite(away_reg_goals))
+  if (nrow(games) == 0) return(PRIOR_TIE_INFLATION)
+
+  home_norm <- purrr::map_chr(games$home_team, normalize_team_name)
+  away_norm <- purrr::map_chr(games$away_team, normalize_team_name)
+
+  predicted_tie <- purrr::map2_dbl(home_norm, away_norm, function(h, a) {
+    lam <- predict_strength_based(model_obj, h, a)
+    sum(team_goal_pmf(lam$home_lambda, model_obj$theta) * team_goal_pmf(lam$away_lambda, model_obj$theta))
+  })
+  observed_tie <- games$home_reg_goals == games$away_reg_goals
+
+  expected_ties <- sum(predicted_tie)
+  if (!is.finite(expected_ties) || expected_ties <= 0) return(PRIOR_TIE_INFLATION)
+  raw_ratio <- sum(observed_tie) / expected_ties
+
+  n <- nrow(games)
+  shrunk <- (n * raw_ratio + TIE_INFLATION_PRIOR_GAMES * PRIOR_TIE_INFLATION) /
+    (n + TIE_INFLATION_PRIOR_GAMES)
+  pmin(pmax(shrunk, MIN_TIE_INFLATION), MAX_TIE_INFLATION)
+}
+
+# Full distribution of the final (book-graded) total. When the model is trained
+# on regulation goals, ties after 60 minutes get exactly one extra goal.
+total_goals_pmf <- function(home_lambda, away_lambda, theta = NA_real_, ot_adjust = FALSE, tie_inflation = 1) {
+  goals <- 0:MAX_GOALS_PROB
+  m <- outer(team_goal_pmf(home_lambda, theta, goals), team_goal_pmf(away_lambda, theta, goals))
+  m <- m / max(sum(m), 1e-12)
+  totals <- outer(goals, goals, FUN = `+`)
+
+  if (ot_adjust) {
+    is_tie <- row(m) == col(m)
+    p_tie <- sum(m[is_tie])
+    if (p_tie > 0 && p_tie < 1) {
+      new_tie <- pmin(p_tie * tie_inflation, 0.6)
+      m[is_tie] <- m[is_tie] * new_tie / p_tie
+      m[!is_tie] <- m[!is_tie] * (1 - new_tie) / (1 - p_tie)
+    }
+    totals[is_tie] <- totals[is_tie] + 1
+  }
+
+  pmf <- numeric(2 * MAX_GOALS_PROB + 2)
+  agg <- tapply(as.vector(m), as.vector(totals), sum)
+  pmf[as.integer(names(agg)) + 1] <- as.numeric(agg)
+  pmf
+}
+
+line_outcome_probs <- function(pmf, line) {
+  k <- seq_along(pmf) - 1
+  list(
+    over = sum(pmf[k > line + 1e-9]),
+    under = sum(pmf[k < line - 1e-9]),
+    push = sum(pmf[abs(k - line) < 1e-9])
   )
 }
+
+pmf_mean <- function(pmf) sum((seq_along(pmf) - 1) * pmf)
 
 predict_strength_based <- function(model_obj, home_team, away_team) {
   strengths <- model_obj$strengths
@@ -1083,88 +1310,247 @@ predict_expected_goals <- function(model_obj, home_team, away_team) {
   )
 }
 
-calculate_over_under_prob <- function(home_lambda, away_lambda, vegas_total, theta = NA_real_) {
-  goals <- 0:MAX_GOALS_PROB
+calculate_over_under_prob <- function(home_lambda, away_lambda, vegas_total, theta = NA_real_,
+                                      ot_adjust = FALSE, tie_inflation = 1) {
+  pmf <- total_goals_pmf(home_lambda, away_lambda, theta, ot_adjust, tie_inflation)
+  pr <- line_outcome_probs(pmf, vegas_total)
+  total_prob <- max(pr$under + pr$over + pr$push, 1e-12)
 
   use_nb <- is.finite(theta) && theta > 0
-  home_probs <- if (use_nb) {
-    dnbinom(goals, mu = home_lambda, size = theta)
-  } else {
-    dpois(goals, home_lambda)
-  }
-  away_probs <- if (use_nb) {
-    dnbinom(goals, mu = away_lambda, size = theta)
-  } else {
-    dpois(goals, away_lambda)
-  }
-
-  prob_matrix <- outer(home_probs, away_probs)
-  total_goals_matrix <- outer(goals, goals, FUN = `+`)
-
-  prob_under <- sum(prob_matrix[total_goals_matrix < vegas_total])
-  prob_over <- sum(prob_matrix[total_goals_matrix > vegas_total])
-  prob_push <- sum(prob_matrix[total_goals_matrix == vegas_total])
-  total_prob <- max(prob_under + prob_over + prob_push, 1e-12)
-
   list(
-    prob_under = prob_under / total_prob,
-    prob_over = prob_over / total_prob,
-    prob_push = prob_push / total_prob,
-    expected_total_goals = home_lambda + away_lambda,
-    scoring_dist = ifelse(use_nb, "Negative Binomial", "Poisson")
+    prob_under = pr$under / total_prob,
+    prob_over = pr$over / total_prob,
+    prob_push = pr$push / total_prob,
+    expected_total_goals = pmf_mean(pmf),
+    scoring_dist = paste0(
+      ifelse(use_nb, "Negative Binomial", "Poisson"),
+      ifelse(ot_adjust, " (regulation) + OT/SO goal", "")
+    )
   )
 }
 
 # ======================================================================
-# PART 3: MASTER WRAPPER FUNCTION
+# PART 3: MARKET, EDGE & MASTER WRAPPER
 # ======================================================================
 
-run_ou_prediction <- function(home_team, away_team, vegas_total, filtered_data, line_source = "Unknown", home_team_display = home_team, away_team_display = away_team) {
-  if (is.null(filtered_data) || nrow(filtered_data) < 10) {
-    stop(
-      paste(
-        "Insufficient data (scraped:",
-        nrow(filtered_data),
-        "games) to train a reliable model. Select a different historical window."
+prob_to_american <- function(p) {
+  ifelse(!is.finite(p) | p <= 0 | p >= 1, NA_real_,
+    ifelse(p >= 0.5, -100 * p / (1 - p), 100 * (1 - p) / p))
+}
+
+# Two-sided quote at a single line (used when a feed gives a line without the
+# full book-by-book odds, e.g. the ESPN total).
+make_line_quotes <- function(total, over_price = NA_real_, under_price = NA_real_, book = "Consensus") {
+  if (!is.finite(total)) return(data.frame())
+  over_price <- suppressWarnings(as.numeric(over_price))
+  under_price <- suppressWarnings(as.numeric(under_price))
+  if (!is.finite(over_price) || abs(over_price) < 100) over_price <- DEFAULT_AMERICAN_PRICE
+  if (!is.finite(under_price) || abs(under_price) < 100) under_price <- DEFAULT_AMERICAN_PRICE
+  book <- if (is.null(book) || length(book) == 0 || is.na(book[[1]]) || !nzchar(book[[1]])) "Consensus" else as.character(book[[1]])
+  data.frame(
+    book_key = tolower(gsub("[^A-Za-z0-9]", "", book)),
+    book_title = book,
+    market_key = "totals",
+    point = c(total, total),
+    side = c("over", "under"),
+    price = c(over_price, under_price),
+    stringsAsFactors = FALSE
+  )
+}
+
+clean_quotes <- function(quotes) {
+  if (is.null(quotes) || !is.data.frame(quotes) || nrow(quotes) == 0) return(data.frame())
+  needed <- c("book_key", "book_title", "point", "side", "price")
+  if (!all(needed %in% names(quotes))) return(data.frame())
+  quotes %>%
+    dplyr::mutate(
+      book_key = tolower(as.character(book_key)),
+      book_title = dplyr::if_else(is.na(book_title) | book_title == "", book_key, as.character(book_title)),
+      point = suppressWarnings(as.numeric(point)),
+      side = tolower(as.character(side)),
+      price = suppressWarnings(as.numeric(price))
+    ) %>%
+    dplyr::filter(
+      is.finite(point), point >= 2, point <= 15,
+      side %in% c("over", "under"),
+      is.finite(price), abs(price) >= 100
+    ) %>%
+    dplyr::distinct(book_key, point, side, .keep_all = TRUE)
+}
+
+# De-vig each book that quotes both sides of `line` and take the median
+# no-vig P(over | no push). This is the market's opinion of the game.
+market_consensus_at_line <- function(quotes, line) {
+  out <- list(fair_over = 0.5, n_books = 0L, assumed = TRUE)
+  quotes <- clean_quotes(quotes)
+  if (nrow(quotes) == 0 || !is.finite(line)) return(out)
+
+  paired <- quotes %>%
+    dplyr::filter(abs(point - line) < 1e-9) %>%
+    dplyr::mutate(implied = american_to_prob(price)) %>%
+    dplyr::group_by(book_key) %>%
+    dplyr::summarise(
+      p_over = implied[side == "over"][1],
+      p_under = implied[side == "under"][1],
+      .groups = "drop"
+    ) %>%
+    dplyr::filter(is.finite(p_over), is.finite(p_under), (p_over + p_under) > 0) %>%
+    dplyr::mutate(fair_over = p_over / (p_over + p_under))
+
+  if (nrow(paired) == 0) return(out)
+  list(fair_over = stats::median(paired$fair_over), n_books = nrow(paired), assumed = FALSE)
+}
+
+# Scale both teams' scoring rates until the model's distribution reproduces the
+# market's no-vig P(over) at the line. The scaled distribution is the market's
+# implied scoring environment expressed in the model's shape.
+solve_market_scale <- function(home_lambda, away_lambda, line, fair_over, theta, ot_adjust, tie_inflation) {
+  f <- function(s) {
+    pr <- line_outcome_probs(total_goals_pmf(home_lambda * s, away_lambda * s, theta, ot_adjust, tie_inflation), line)
+    pr$over / max(pr$over + pr$under, 1e-12) - fair_over
+  }
+  lo <- 0.4
+  hi <- 2.5
+  f_lo <- f(lo)
+  f_hi <- f(hi)
+  if (!is.finite(f_lo) || !is.finite(f_hi)) return(1)
+  if (f_lo >= 0) return(lo)
+  if (f_hi <= 0) return(hi)
+  stats::uniroot(f, c(lo, hi), tol = 1e-7)$root
+}
+
+# Expected value of every available quote under the final probability
+# distribution. EV is per unit staked; pushes refund the stake.
+evaluate_quotes <- function(quotes, pmf) {
+  quotes <- clean_quotes(quotes)
+  if (length(BETTABLE_BOOKS) > 0) {
+    quotes <- quotes[quotes$book_key %in% tolower(BETTABLE_BOOKS), , drop = FALSE]
+  }
+  if (nrow(quotes) == 0) return(data.frame())
+
+  probs <- lapply(quotes$point, function(pt) line_outcome_probs(pmf, pt))
+  p_over <- vapply(probs, function(p) p$over, numeric(1))
+  p_under <- vapply(probs, function(p) p$under, numeric(1))
+  p_push <- vapply(probs, function(p) p$push, numeric(1))
+
+  quotes %>%
+    dplyr::mutate(
+      p_win = ifelse(side == "over", p_over, p_under),
+      p_lose = ifelse(side == "over", p_under, p_over),
+      p_push = p_push,
+      decimal = american_to_decimal(price),
+      ev = p_win * (decimal - 1) - p_lose,
+      fair_price = prob_to_american(p_win / pmax(p_win + p_lose, 1e-12))
+    ) %>%
+    dplyr::filter(is.finite(ev)) %>%
+    dplyr::arrange(dplyr::desc(ev))
+}
+
+run_ou_prediction <- function(home_team, away_team, vegas_total, filtered_data, line_source = "Unknown",
+                              home_team_display = home_team, away_team_display = away_team,
+                              quotes = NULL, model_obj = NULL,
+                              model_weight = DEFAULT_MODEL_MARKET_WEIGHT) {
+  if (is.null(model_obj)) {
+    if (is.null(filtered_data) || nrow(filtered_data) < 10) {
+      stop(
+        paste(
+          "Insufficient data (scraped:",
+          nrow(filtered_data),
+          "games) to train a reliable model. Select a different historical window."
+        )
       )
-    )
+    }
+    message(paste("Training model for", away_team, "at", home_team))
+    model_obj <- build_count_model(filtered_data)
   }
 
-  message(paste("Training model for", away_team, "at", home_team))
-  nhl_model <- build_count_model(filtered_data)
-  lambdas <- predict_expected_goals(nhl_model, home_team, away_team)
+  lambdas <- predict_expected_goals(model_obj, home_team, away_team)
+  theta <- lambdas$theta
+  ot_adjust <- isTRUE(model_obj$use_regulation)
+  tie_inflation <- model_obj$tie_inflation %||% 1
 
-  probabilities <- calculate_over_under_prob(
-    lambdas$home_lambda,
-    lambdas$away_lambda,
-    vegas_total = vegas_total,
-    theta = lambdas$theta
-  )
+  quotes <- clean_quotes(quotes)
+  if (nrow(quotes) == 0) quotes <- make_line_quotes(vegas_total, book = line_source)
 
-  edge_strength <- abs(probabilities$prob_over - probabilities$prob_under)
-  lean <- dplyr::case_when(
-    edge_strength < MIN_EDGE_FOR_PICK ~ "NO EDGE",
-    probabilities$prob_over > probabilities$prob_under ~ "OVER",
-    probabilities$prob_under > probabilities$prob_over ~ "UNDER",
-    TRUE ~ "NO EDGE"
+  # 1) Pure model view.
+  model_probs <- calculate_over_under_prob(lambdas$home_lambda, lambdas$away_lambda, vegas_total, theta, ot_adjust, tie_inflation)
+
+  # 2) Market view (no-vig) expressed in the same distributional shape.
+  consensus <- market_consensus_at_line(quotes, vegas_total)
+  market_scale <- solve_market_scale(
+    lambdas$home_lambda, lambdas$away_lambda, vegas_total, consensus$fair_over,
+    theta, ot_adjust, tie_inflation
   )
+  market_total <- pmf_mean(total_goals_pmf(
+    lambdas$home_lambda * market_scale, lambdas$away_lambda * market_scale, theta, ot_adjust, tie_inflation
+  ))
+
+  # 3) Final view: shrink the model toward the market.
+  model_weight <- pmin(pmax(model_weight, 0), 1)
+  final_scale <- model_weight * 1 + (1 - model_weight) * market_scale
+  final_home <- lambdas$home_lambda * final_scale
+  final_away <- lambdas$away_lambda * final_scale
+  final_pmf <- total_goals_pmf(final_home, final_away, theta, ot_adjust, tie_inflation)
+  probabilities <- calculate_over_under_prob(final_home, final_away, vegas_total, theta, ot_adjust, tie_inflation)
+
+  # 4) Price every quote (line shopping) and keep the best.
+  bets <- evaluate_quotes(quotes, final_pmf)
+  best <- if (nrow(bets) > 0) bets[1, ] else NULL
+  best_ev <- if (!is.null(best)) best$ev else NA_real_
+
+  lean <- if (!is.null(best) && is.finite(best_ev) && best_ev >= MIN_EV_FOR_PICK) toupper(best$side) else "NO EDGE"
   matchup <- paste(away_team_display, "at", home_team_display)
-  prediction_label <- ifelse(lean == "NO EDGE", "NO EDGE", paste(lean, vegas_total))
+  prediction_label <- if (lean == "NO EDGE") {
+    "NO EDGE"
+  } else {
+    paste0(lean, " ", best$point, " (", format_american(best$price), " ", best$book_title, ")")
+  }
+
+  bet_side <- if (!is.null(best)) toupper(best$side) else NA_character_
+  bet_line <- if (!is.null(best)) best$point else NA_real_
+  bet_price <- if (!is.null(best)) best$price else NA_real_
+  bet_book <- if (!is.null(best)) best$book_title else NA_character_
+  bet_win_prob <- if (!is.null(best)) best$p_win else NA_real_
+  bet_fair_price <- if (!is.null(best)) best$fair_price else NA_real_
+
+  quote_table <- if (nrow(bets) > 0) {
+    bets %>%
+      dplyr::transmute(
+        Book = book_title,
+        Bet = paste(toupper(side), point),
+        Price = format_american(price),
+        `Model Win %` = sprintf("%.1f%%", 100 * p_win),
+        `Fair Price` = format_american(fair_price),
+        EV = sprintf("%+.1f%%", 100 * ev)
+      )
+  } else {
+    NULL
+  }
 
   details_df <- data.frame(
     Metric = c(
       "Matchup",
-      "Vegas Line",
-      "Vegas Line Source",
-      "Predicted Home Goals",
-      "Predicted Away Goals",
-      "Model Expected Total",
-      "Probability OVER",
-      "Probability UNDER",
-      "Probability PUSH",
+      "Consensus Line",
+      "Line Source",
+      "Books De-vigged for Market View",
+      "Market No-Vig P(OVER)",
+      "Market Implied Total",
+      "Model Expected Total (raw)",
+      "Model P(OVER) (raw)",
+      "Model Weight vs Market",
+      "Final Expected Total",
+      "Final P(OVER)",
+      "Final P(UNDER)",
+      "Final P(PUSH)",
+      "Best Bet",
+      "Best Bet Win Prob",
+      "Best Bet Fair Price",
+      "Best Bet EV",
       "Model Lean",
-      "Edge Strength |Over-Under|",
+      if (ot_adjust) "Predicted Home Goals (regulation)" else "Predicted Home Goals",
+      if (ot_adjust) "Predicted Away Goals (regulation)" else "Predicted Away Goals",
       "Model Blend Weight (NB)",
+      "Regulation Tie Inflation",
       "Sample Size (Home Team Games)",
       "Sample Size (Away Team Games)",
       "Scoring Distribution"
@@ -1173,15 +1559,25 @@ run_ou_prediction <- function(home_team, away_team, vegas_total, filtered_data, 
       matchup,
       vegas_total,
       line_source,
-      round(lambdas$home_lambda, 3),
-      round(lambdas$away_lambda, 3),
+      if (consensus$assumed) paste0("0 (assumed fair at ", format_american(DEFAULT_AMERICAN_PRICE), ")") else consensus$n_books,
+      round(consensus$fair_over, 4),
+      round(market_total, 3),
+      round(model_probs$expected_total_goals, 3),
+      round(model_probs$prob_over, 4),
+      round(model_weight, 3),
       round(probabilities$expected_total_goals, 3),
       round(probabilities$prob_over, 4),
       round(probabilities$prob_under, 4),
       round(probabilities$prob_push, 4),
+      if (!is.null(best)) paste0(bet_side, " ", bet_line, " ", format_american(bet_price), " (", bet_book, ")") else "n/a",
+      round(bet_win_prob, 4),
+      format_american(bet_fair_price),
+      if (is.finite(best_ev)) sprintf("%+.2f%%", 100 * best_ev) else "n/a",
       lean,
-      round(edge_strength, 4),
+      round(final_home, 3),
+      round(final_away, 3),
       round(lambdas$blend_weight, 3),
+      if (ot_adjust) round(tie_inflation, 3) else "n/a (OT not detected in data)",
       lambdas$home_games,
       lambdas$away_games,
       probabilities$scoring_dist
@@ -1196,10 +1592,23 @@ run_ou_prediction <- function(home_team, away_team, vegas_total, filtered_data, 
     prediction_label = prediction_label,
     lean = lean,
     expected_total = probabilities$expected_total_goals,
+    model_total = model_probs$expected_total_goals,
+    market_total = market_total,
+    market_fair_over = consensus$fair_over,
+    model_prob_over = model_probs$prob_over,
+    model_weight = model_weight,
     prob_over = probabilities$prob_over,
     prob_under = probabilities$prob_under,
     prob_push = probabilities$prob_push,
-    edge_strength = edge_strength,
+    edge_strength = best_ev,
+    ev = best_ev,
+    bet_side = bet_side,
+    bet_line = bet_line,
+    bet_price = bet_price,
+    bet_book = bet_book,
+    bet_win_prob = bet_win_prob,
+    bet_fair_price = bet_fair_price,
+    quote_table = quote_table,
     details = details_df
   )
 }
@@ -1222,16 +1631,42 @@ empty_prediction_log <- function() {
     lean = character(),
     prediction_label = character(),
     predicted_at = character(),
+    model_total = numeric(),
+    market_total = numeric(),
+    market_fair_over = numeric(),
+    bet_side = character(),
+    bet_line = numeric(),
+    bet_price = numeric(),
+    bet_book = character(),
+    ev = numeric(),
     stringsAsFactors = FALSE
   )
+}
+
+# Bring any log (including ones written before the EV columns existed) to the
+# current schema so rbind/joins never fail.
+conform_prediction_log <- function(df) {
+  template <- empty_prediction_log()
+  if (is.null(df) || nrow(df) == 0) return(template)
+  for (nm in names(template)) {
+    if (!nm %in% names(df)) {
+      df[[nm]] <- if (inherits(template[[nm]], "Date")) as.Date(NA) else methods::as(NA, class(template[[nm]]))
+    }
+  }
+  df$game_id <- as.character(df$game_id)
+  df$game_date <- as.Date(df$game_date)
+  for (nm in names(template)) {
+    if (is.numeric(template[[nm]])) df[[nm]] <- suppressWarnings(as.numeric(df[[nm]]))
+    if (is.character(template[[nm]])) df[[nm]] <- as.character(df[[nm]])
+  }
+  df[, names(template), drop = FALSE]
 }
 
 read_prediction_log <- function(path = PREDICTION_LOG_PATH) {
   if (!file.exists(path)) return(empty_prediction_log())
   tryCatch({
-    df <- read.csv(path, stringsAsFactors = FALSE)
-    df$game_date <- as.Date(df$game_date)
-    df
+    df <- read.csv(path, stringsAsFactors = FALSE, colClasses = c(game_id = "character"))
+    conform_prediction_log(df)
   }, error = function(e) {
     cat(paste("WARNING: Could not read prediction log:", conditionMessage(e), "\n"))
     empty_prediction_log()
@@ -1240,31 +1675,132 @@ read_prediction_log <- function(path = PREDICTION_LOG_PATH) {
 
 save_prediction_log <- function(log_df, path = PREDICTION_LOG_PATH) {
   tryCatch(
-    write.csv(log_df, path, row.names = FALSE),
+    write.csv(conform_prediction_log(log_df), path, row.names = FALSE),
     error = function(e) {
       cat(paste("WARNING: Could not save prediction log:", conditionMessage(e), "\n"))
     }
   )
 }
 
-log_upcoming_predictions <- function(schedule_df, historical_data, path = PREDICTION_LOG_PATH) {
-  if (is.null(schedule_df) || nrow(schedule_df) == 0) return(invisible(NULL))
-  if (is.null(historical_data) || nrow(historical_data) == 0) return(invisible(NULL))
+prediction_log_row <- function(game_id, game_date, home_team, away_team, result) {
+  conform_prediction_log(data.frame(
+    game_id = as.character(game_id),
+    game_date = as.Date(game_date),
+    home_team = home_team,
+    away_team = away_team,
+    vegas_total = result$vegas_total,
+    line_source = result$line_source,
+    expected_total = result$expected_total,
+    prob_over = result$prob_over,
+    prob_under = result$prob_under,
+    lean = result$lean,
+    prediction_label = result$prediction_label,
+    predicted_at = as.character(Sys.time()),
+    model_total = result$model_total,
+    market_total = result$market_total,
+    market_fair_over = result$market_fair_over,
+    bet_side = result$bet_side,
+    bet_line = result$bet_line,
+    bet_price = result$bet_price,
+    bet_book = result$bet_book,
+    ev = result$ev,
+    stringsAsFactors = FALSE
+  ))
+}
 
-  current_log <- read_prediction_log(path)
-
+get_training_data <- function(historical_data) {
+  if (is.null(historical_data) || nrow(historical_data) == 0) return(historical_data)
   filter_date <- Sys.Date() - HISTORY_DAYS + 1
-  filtered_data <- historical_data %>%
+  filtered <- historical_data %>%
     dplyr::filter(date >= filter_date, !is.na(home_goals), !is.na(away_goals))
-  if (nrow(filtered_data) < MIN_TEAM_GAMES_FOR_MODEL) {
-    filtered_data <- historical_data %>%
+  if (nrow(filtered) < MIN_TEAM_GAMES_FOR_MODEL) {
+    filtered <- historical_data %>%
       dplyr::filter(!is.na(home_goals), !is.na(away_goals))
   }
+  filtered
+}
+
+# Join logged predictions to final scores and grade the logged bet (at the
+# line/price actually recommended; older rows fall back to the consensus line
+# at the default price). Units are per 1 unit staked.
+grade_predictions <- function(log_df, historical_data) {
+  log_df <- conform_prediction_log(log_df)
+  if (nrow(log_df) == 0 || is.null(historical_data) || nrow(historical_data) == 0) return(NULL)
+
+  results <- historical_data %>%
+    dplyr::mutate(game_id = as.character(game_id)) %>%
+    dplyr::filter(is.finite(home_goals), is.finite(away_goals)) %>%
+    dplyr::distinct(game_id, .keep_all = TRUE) %>%
+    dplyr::select(game_id, home_goals, away_goals)
+
+  graded <- log_df %>%
+    dplyr::inner_join(results, by = "game_id")
+  if (nrow(graded) == 0) return(NULL)
+
+  graded %>%
+    dplyr::mutate(
+      actual_total = home_goals + away_goals,
+      graded_line = dplyr::coalesce(bet_line, vegas_total),
+      graded_price = dplyr::coalesce(bet_price, DEFAULT_AMERICAN_PRICE),
+      actual_result = dplyr::case_when(
+        actual_total > graded_line ~ "OVER",
+        actual_total < graded_line ~ "UNDER",
+        TRUE ~ "PUSH"
+      ),
+      hit = dplyr::case_when(
+        lean == "NO EDGE" ~ "—",
+        actual_result == "PUSH" ~ "Push",
+        lean == actual_result ~ "✓",
+        TRUE ~ "✗"
+      ),
+      units = dplyr::case_when(
+        hit == "✓" ~ american_to_decimal(graded_price) - 1,
+        hit == "✗" ~ -1,
+        TRUE ~ 0
+      )
+    )
+}
+
+# How much should the model move us off the market? Regress (actual - market)
+# on (model - market) through the origin; the slope is the optimal weight.
+# Combine with a normal prior so a handful of games can't swing it.
+estimate_model_market_weight <- function(log_df, historical_data) {
+  out <- list(weight = DEFAULT_MODEL_MARKET_WEIGHT, n = 0L, raw = NA_real_)
+  graded <- grade_predictions(log_df, historical_data)
+  if (is.null(graded)) return(out)
+
+  d <- graded %>%
+    dplyr::filter(is.finite(model_total), is.finite(market_total), is.finite(actual_total))
+  if (nrow(d) < 10) return(out)
+
+  x <- d$model_total - d$market_total
+  y <- d$actual_total - d$market_total
+  sxx <- sum(x^2)
+  if (!is.finite(sxx) || sxx <= 1e-8) return(out)
+
+  w_hat <- sum(x * y) / sxx
+  resid_var <- max(stats::var(y - w_hat * x), 2)
+  prior_var <- MODEL_WEIGHT_PRIOR_SD^2
+  data_prec <- sxx / resid_var
+  w_post <- (DEFAULT_MODEL_MARKET_WEIGHT / prior_var + w_hat * data_prec) / (1 / prior_var + data_prec)
+
+  list(
+    weight = pmin(pmax(w_post, MIN_MODEL_MARKET_WEIGHT), MAX_MODEL_MARKET_WEIGHT),
+    n = nrow(d),
+    raw = w_hat
+  )
+}
+
+log_upcoming_predictions <- function(schedule_df, model_obj, model_weight, path = PREDICTION_LOG_PATH) {
+  if (is.null(schedule_df) || nrow(schedule_df) == 0) return(invisible(NULL))
+  if (is.null(model_obj)) return(invisible(NULL))
+
+  current_log <- read_prediction_log(path)
 
   new_rows <- list()
   for (i in seq_len(nrow(schedule_df))) {
     game <- schedule_df[i, ]
-    game_id <- game$game_id[[1]]
+    game_id <- as.character(game$game_id[[1]])
     if (game_id %in% current_log$game_id) next
 
     home_team_raw <- game$home_team[[1]]
@@ -1275,12 +1811,20 @@ log_upcoming_predictions <- function(schedule_df, historical_data, path = PREDIC
 
     vegas_total <- suppressWarnings(as.numeric(game$vegas_total[[1]]))
     line_source <- "ESPN (cached)"
+    quotes <- NULL
 
-    if (!is.finite(vegas_total) || vegas_total < 2 || vegas_total > 15) {
+    if (is.finite(vegas_total) && vegas_total >= 2 && vegas_total <= 15) {
+      quotes <- make_line_quotes(
+        vegas_total,
+        game$vegas_over_price[[1]] %||% NA_real_,
+        game$vegas_under_price[[1]] %||% NA_real_,
+        book = game$vegas_provider[[1]] %||% line_source
+      )
+    } else {
       cat(paste("LOGGING: No ESPN total for", away_team_raw, "at", home_team_raw, "- trying Odds API...\n"))
       odds_meta <- tryCatch(
         fetch_total_from_odds_api(home_team_raw, away_team_raw, game$game_date[[1]], return_meta = TRUE),
-        error = function(e) list(total = NA_real_, reason = conditionMessage(e), book = NA_character_)
+        error = function(e) list(total = NA_real_, reason = conditionMessage(e), book = NA_character_, quotes = data.frame())
       )
       vegas_total <- odds_meta$total
       if (is.finite(vegas_total) && vegas_total >= 2 && vegas_total <= 15) {
@@ -1289,6 +1833,7 @@ log_upcoming_predictions <- function(schedule_df, historical_data, path = PREDIC
         } else {
           "The Odds API"
         }
+        quotes <- odds_meta$quotes
       }
     }
 
@@ -1302,29 +1847,23 @@ log_upcoming_predictions <- function(schedule_df, historical_data, path = PREDIC
         home_team = home_team,
         away_team = away_team,
         vegas_total = vegas_total,
-        filtered_data = filtered_data,
+        filtered_data = NULL,
         line_source = line_source,
         home_team_display = home_team_raw,
-        away_team_display = away_team_raw
+        away_team_display = away_team_raw,
+        quotes = quotes,
+        model_obj = model_obj,
+        model_weight = model_weight
       ),
-      error = function(e) NULL
+      error = function(e) {
+        cat(paste("LOGGING: Prediction failed for", away_team_raw, "at", home_team_raw, ":", conditionMessage(e), "\n"))
+        NULL
+      }
     )
     if (is.null(result)) next
 
-    new_rows[[length(new_rows) + 1]] <- data.frame(
-      game_id = game_id,
-      game_date = game$game_date[[1]],
-      home_team = home_team_raw,
-      away_team = away_team_raw,
-      vegas_total = result$vegas_total,
-      line_source = result$line_source,
-      expected_total = result$expected_total,
-      prob_over = result$prob_over,
-      prob_under = result$prob_under,
-      lean = result$lean,
-      prediction_label = result$prediction_label,
-      predicted_at = as.character(Sys.time()),
-      stringsAsFactors = FALSE
+    new_rows[[length(new_rows) + 1]] <- prediction_log_row(
+      game_id, game$game_date[[1]], home_team_raw, away_team_raw, result
     )
   }
 
@@ -1333,14 +1872,44 @@ log_upcoming_predictions <- function(schedule_df, historical_data, path = PREDIC
     save_prediction_log(updated, path)
     cat(paste("LOGGING: Logged", length(new_rows), "new prediction(s) at startup.\n"))
   } else {
-    cat("LOGGING: No new predictions to log at startup (all games already logged or no ESPN line available).\n")
+    cat("LOGGING: No new predictions to log at startup (all games already logged or no line available).\n")
   }
 
   invisible(NULL)
 }
 
+# Fit once at startup; every prediction in this session reuses it.
+TRAINING_DATA <- get_training_data(CACHED_HISTORICAL_DATA)
+FITTED_MODEL <- tryCatch(
+  build_count_model(TRAINING_DATA),
+  error = function(e) {
+    cat(paste("WARNING: Model training failed:", conditionMessage(e), "\n"))
+    NULL
+  }
+)
+if (!is.null(FITTED_MODEL)) {
+  cat(paste0(
+    "MODEL: Trained on ", FITTED_MODEL$n_games, " games. Regulation/OT modelling: ",
+    if (FITTED_MODEL$use_regulation) {
+      paste0("on (OT rate ", round(100 * FITTED_MODEL$ot_rate, 1), "%, tie inflation ", round(FITTED_MODEL$tie_inflation, 3), ")")
+    } else {
+      "off (no OT info in feed)"
+    },
+    "\n"
+  ))
+}
+
+MODEL_WEIGHT_FIT <- estimate_model_market_weight(read_prediction_log(), CACHED_HISTORICAL_DATA)
+MODEL_MARKET_WEIGHT_USED <- MODEL_WEIGHT_FIT$weight
+cat(paste0(
+  "MODEL: Model-vs-market weight ", round(MODEL_MARKET_WEIGHT_USED, 3),
+  if (MODEL_WEIGHT_FIT$n > 0) paste0(" (calibrated on ", MODEL_WEIGHT_FIT$n, " graded games)") else " (prior; not enough graded games yet)",
+  "\n"
+))
+
 cat("LOGGING: Logging predictions for all upcoming games at startup...\n")
-log_upcoming_predictions(UPCOMING_SCHEDULE, CACHED_HISTORICAL_DATA)
+log_upcoming_predictions(UPCOMING_SCHEDULE, FITTED_MODEL, MODEL_MARKET_WEIGHT_USED)
+
 
 # ======================================================================
 # PART 4: SHINY APPLICATION UI AND SERVER
@@ -1357,8 +1926,16 @@ ui <- fluidPage(
     sidebarPanel(
       p(
         tags$b("Technical Note:"),
-        "Predictions blend a recency-weighted negative binomial model with smoothed team attack/defense rates.",
+        "Predictions blend a recency-weighted negative binomial model with smoothed team attack/defense rates,",
+        "fit to regulation goals with tied games getting the OT/shootout goal.",
         paste0("The model trains on the last ", HISTORY_DAYS, " days of game results.")
+      ),
+      p(
+        tags$b("Finding an edge:"),
+        "the model is shrunk toward the no-vig market (weight on the model: ",
+        paste0(round(MODEL_MARKET_WEIGHT_USED, 2), ")."),
+        "Every available book line and price is then priced for expected value, and a pick is only made when the best bet clears",
+        paste0(round(100 * MIN_EV_FOR_PICK, 1), "% EV at the actual odds (vig included).")
       ),
       hr(),
       p(
@@ -1393,6 +1970,8 @@ ui <- fluidPage(
           br(),
           br(),
           tableOutput("prediction_table"),
+          uiOutput("line_shop_header"),
+          tableOutput("line_shop_table"),
           hr(),
           h3("Select Upcoming Game"),
           uiOutput("game_selector_ui")
@@ -1475,47 +2054,68 @@ server <- function(input, output, session) {
       return("ERROR: Selected game is missing team data.")
     }
 
+    if (is.null(FITTED_MODEL)) {
+      return("ERROR: The model could not be trained from the cached game results.")
+    }
+
+    game_date <- if (!is.na(selected$game_date[[1]])) {
+      selected$game_date[[1]]
+    } else {
+      as.Date(selected$start_time_local[[1]], tz = "America/New_York")
+    }
+    valid_total <- function(x) length(x) > 0 && is.finite(x) && x >= 2 && x <= 15
+
+    # Prefer the Odds API: it gives every book's line and price, which is what
+    # line shopping needs. Fall back to single-line feeds.
     line_source <- "Unavailable"
+    quotes <- NULL
     odds_meta <- isolate(fetch_total_from_odds_api(
       home_team = home_team,
       away_team = away_team,
-      game_date = if (!is.na(selected$game_date[[1]])) {
-        selected$game_date[[1]]
-      } else {
-        as.Date(selected$start_time_local[[1]], tz = "America/New_York")
-      },
+      game_date = game_date,
       return_meta = TRUE
     ))
     vegas_total <- odds_meta$total
-    if (is.finite(vegas_total) && vegas_total >= 2 && vegas_total <= 15) {
+    if (valid_total(vegas_total)) {
       odds_book <- ""
       if (!is.null(odds_meta$book) && length(odds_meta$book) > 0 && !is.na(odds_meta$book[[1]])) {
         odds_book <- as.character(odds_meta$book[[1]])
       }
       line_source <- if (nzchar(odds_book)) odds_book else "The Odds API"
+      quotes <- odds_meta$quotes
     }
 
-    if (!is.finite(vegas_total) || vegas_total < 2 || vegas_total > 15) {
+    if (!valid_total(vegas_total)) {
       line_source <- "ESPN (cached)"
       vegas_total <- suppressWarnings(as.numeric(selected$vegas_total[[1]]))
+      if (valid_total(vegas_total)) {
+        quotes <- make_line_quotes(
+          vegas_total,
+          selected$vegas_over_price[[1]],
+          selected$vegas_under_price[[1]],
+          book = selected$vegas_provider[[1]] %||% line_source
+        )
+      }
     }
-    if (!is.finite(vegas_total) || vegas_total < 2 || vegas_total > 15) {
+    if (!valid_total(vegas_total)) {
       line_source <- "ESPN (live refresh)"
       vegas_total <- fetch_game_vegas_total(selected$game_id[[1]], selected$game_date[[1]])
+      quotes <- NULL
     }
-    if (!is.finite(vegas_total) || vegas_total < 2 || vegas_total > 15) {
+    if (!valid_total(vegas_total)) {
       log_row <- prediction_log() %>%
         dplyr::filter(as.character(game_id) == as.character(selected$game_id[[1]])) %>%
         dplyr::slice(1)
       if (nrow(log_row) > 0) {
         cached_total <- suppressWarnings(as.numeric(log_row$vegas_total[[1]]))
-        if (is.finite(cached_total) && cached_total >= 2 && cached_total <= 15) {
+        if (valid_total(cached_total)) {
           vegas_total <- cached_total
           line_source <- paste0(log_row$line_source[[1]], " (cached)")
+          quotes <- NULL
         }
       }
     }
-    if (!is.finite(vegas_total) || vegas_total < 2 || vegas_total > 15) {
+    if (!valid_total(vegas_total)) {
       return(
         paste(
           "ERROR: No sportsbook total is currently available.",
@@ -1524,35 +2124,21 @@ server <- function(input, output, session) {
       )
     }
 
-    filter_date <- Sys.Date() - HISTORY_DAYS + 1
-
-    filtered_data <- CACHED_HISTORICAL_DATA %>%
-      dplyr::filter(
-        date >= filter_date,
-        !is.na(home_goals),
-        !is.na(away_goals)
-      )
-    
-    if (nrow(filtered_data) < MIN_TEAM_GAMES_FOR_MODEL) {
-      filtered_data <- CACHED_HISTORICAL_DATA %>%
-        dplyr::filter(
-          !is.na(home_goals),
-          !is.na(away_goals)
-        )
-    }
-
-    withProgress(message = "Calculating...", detail = "Filtering data and training model.", value = 0.5, {
+    withProgress(message = "Calculating...", detail = "Pricing every available line.", value = 0.5, {
       result <- tryCatch(
         run_ou_prediction(
           home_team = home_team,
           away_team = away_team,
           vegas_total = vegas_total,
-          filtered_data = filtered_data,
+          filtered_data = NULL,
           line_source = line_source,
           home_team_display = home_team_raw,
-          away_team_display = away_team_raw
+          away_team_display = away_team_raw,
+          quotes = quotes,
+          model_obj = FITTED_MODEL,
+          model_weight = MODEL_MARKET_WEIGHT_USED
         ),
-        error = function(e) as.character(e)
+        error = function(e) paste("ERROR:", conditionMessage(e))
       )
 
       incProgress(1.0)
@@ -1573,30 +2159,20 @@ server <- function(input, output, session) {
 
     existing_idx <- which(current_log$game_id == game_id)
     already_logged <- length(existing_idx) > 0
-    espn_only_sources <- c("ESPN (cached)", "ESPN (live refresh)")
+    # Single-line sources (ESPN, cached) get replaced once full book-by-book
+    # odds are available for the game.
+    is_single_line_source <- function(src) is.na(src) | grepl("^ESPN|\\(cached\\)$", src)
     can_upgrade <- already_logged &&
-      current_log$line_source[existing_idx[1]] %in% espn_only_sources &&
-      !res$line_source %in% espn_only_sources
+      is_single_line_source(current_log$line_source[existing_idx[1]]) &&
+      !is_single_line_source(res$line_source)
     if (already_logged && !can_upgrade) return()
 
-    new_row <- data.frame(
-      game_id = game_id,
-      game_date = game$game_date[[1]],
-      home_team = game$home_team[[1]],
-      away_team = game$away_team[[1]],
-      vegas_total = res$vegas_total,
-      line_source = res$line_source,
-      expected_total = res$expected_total,
-      prob_over = res$prob_over,
-      prob_under = res$prob_under,
-      lean = res$lean,
-      prediction_label = res$prediction_label,
-      predicted_at = as.character(Sys.time()),
-      stringsAsFactors = FALSE
+    new_row <- prediction_log_row(
+      game_id, game$game_date[[1]], game$home_team[[1]], game$away_team[[1]], res
     )
 
     updated <- if (can_upgrade) {
-      current_log[existing_idx, ] <- new_row
+      current_log[existing_idx[1], ] <- new_row
       current_log
     } else {
       rbind(current_log, new_row)
@@ -1613,14 +2189,26 @@ server <- function(input, output, session) {
       return(invisible(NULL))
     }
 
+    best_line <- if (!is.na(res$bet_side)) {
+      paste0(
+        res$bet_side, " ", res$bet_line, " ", format_american(res$bet_price), " @ ", res$bet_book,
+        " | win ", sprintf("%.1f%%", 100 * res$bet_win_prob),
+        " | fair ", format_american(res$bet_fair_price),
+        " | EV ", sprintf("%+.2f%%", 100 * res$ev)
+      )
+    } else {
+      "n/a"
+    }
     cat(
       paste0("Prediction: ", res$prediction_label), "\n",
       paste0("Matchup: ", res$matchup), "\n",
-      paste0("Model Expected Total: ", round(res$expected_total, 3)), "\n",
-      paste0("P(OVER): ", round(res$prob_over, 4),
-             " | P(UNDER): ", round(res$prob_under, 4),
-             " | P(PUSH): ", round(res$prob_push, 4)), "\n",
-      paste0("Edge Strength |Over-Under|: ", round(res$edge_strength, 4))
+      paste0("Best available bet: ", best_line), "\n",
+      paste0("Expected Total: ", round(res$expected_total, 2),
+             " (model ", round(res$model_total, 2), ", market ", round(res$market_total, 2), ")"), "\n",
+      paste0("At ", res$vegas_total, ": P(OVER) ", round(res$prob_over, 4),
+             " | P(UNDER) ", round(res$prob_under, 4),
+             " | P(PUSH) ", round(res$prob_push, 4)), "\n",
+      paste0("Pick threshold: EV >= ", sprintf("%.1f%%", 100 * MIN_EV_FOR_PICK))
     )
   })
 
@@ -1632,56 +2220,49 @@ server <- function(input, output, session) {
     res$details
   }, striped = TRUE, bordered = TRUE, hover = TRUE)
 
-  history_data <- reactive({
-    log <- prediction_log()
-    if (nrow(log) == 0) return(NULL)
+  output$line_shop_header <- renderUI({
+    if (!details_visible()) return(NULL)
+    res <- model_results()
+    if (is.character(res) || is.null(res$quote_table)) return(NULL)
+    h4("Line shopping: every available quote, best EV first")
+  })
 
-    # Coerce game_id to character on both sides to avoid type-mismatch join errors
-    # (ESPN JSON sometimes delivers IDs as numeric, CSV always reads them back as character)
-    log$game_id <- as.character(log$game_id)
-    hist_lookup <- CACHED_HISTORICAL_DATA |>
-      dplyr::mutate(game_id = as.character(game_id)) |>
-      dplyr::select(game_id, home_goals, away_goals)
+  output$line_shop_table <- renderTable({
+    if (!details_visible()) return(NULL)
+    res <- model_results()
+    if (is.character(res)) return(NULL)
+    res$quote_table
+  }, striped = TRUE, bordered = TRUE, hover = TRUE)
 
-    # Join stored predictions with actual results from completed games
-    history <- tryCatch(
-      log |>
-        dplyr::inner_join(hist_lookup, by = "game_id") |>
-        dplyr::arrange(dplyr::desc(game_date)) |>
-        head(HISTORY_DISPLAY_COUNT),
+  graded_history <- reactive({
+    graded <- tryCatch(
+      grade_predictions(prediction_log(), CACHED_HISTORICAL_DATA),
       error = function(e) {
-        cat(paste("WARNING: history_data join failed:", conditionMessage(e), "\n"))
+        cat(paste("WARNING: grading history failed:", conditionMessage(e), "\n"))
         NULL
       }
     )
-    if (is.null(history)) return(NULL)
+    if (is.null(graded) || nrow(graded) == 0) return(NULL)
+    graded |> dplyr::arrange(dplyr::desc(game_date))
+  })
 
-    if (nrow(history) == 0) return(NULL)
+  history_data <- reactive({
+    graded <- graded_history()
+    if (is.null(graded)) return(NULL)
 
-    history |>
-      dplyr::mutate(
-        actual_total = home_goals + away_goals,
-        actual_result = dplyr::case_when(
-          actual_total > vegas_total ~ "OVER",
-          actual_total < vegas_total ~ "UNDER",
-          TRUE ~ "PUSH"
-        ),
-        hit = dplyr::case_when(
-          lean == "NO EDGE" ~ "\u2014",
-          lean == actual_result ~ "\u2713",
-          actual_result == "PUSH" ~ "Push",
-          TRUE ~ "\u2717"
-        )
-      ) |>
+    graded |>
+      head(HISTORY_DISPLAY_COUNT) |>
       dplyr::transmute(
         Date = format(game_date, "%m/%d"),
         Matchup = paste(away_team, "at", home_team),
         Line = vegas_total,
         Pick = prediction_label,
+        EV = ifelse(is.finite(ev), sprintf("%+.1f%%", 100 * ev), ""),
         Expected = round(expected_total, 1),
         Actual = as.integer(actual_total),
         Result = actual_result,
-        Hit = hit
+        Hit = hit,
+        Units = ifelse(hit == "\u2014", "", sprintf("%+.2f", units))
       )
   })
 
@@ -1690,24 +2271,29 @@ server <- function(input, output, session) {
   }, striped = TRUE, bordered = TRUE, hover = TRUE)
 
   output$history_record <- renderUI({
-    hd <- history_data()
+    hd <- graded_history()
     if (is.null(hd) || nrow(hd) == 0) {
       return(p("No completed games with stored predictions yet. Predictions are logged as you use the app."))
     }
 
-    picks <- hd |> dplyr::filter(Hit != "\u2014")
+    picks <- hd |> dplyr::filter(hit != "\u2014")
     if (nrow(picks) == 0) {
       return(p("Model had no picks with sufficient edge in completed games."))
     }
 
-    wins <- sum(picks$Hit == "\u2713")
-    losses <- sum(picks$Hit == "\u2717")
-    pushes <- sum(picks$Hit == "Push")
+    wins <- sum(picks$hit == "\u2713")
+    losses <- sum(picks$hit == "\u2717")
+    pushes <- sum(picks$hit == "Push")
+    units <- sum(picks$units, na.rm = TRUE)
+    roi <- units / nrow(picks)
+    avg_ev <- mean(picks$ev, na.rm = TRUE)
 
     record_text <- paste0(
       wins, "-", losses,
       if (pushes > 0) paste0("-", pushes) else "",
-      " on ", nrow(picks), " pick", if (nrow(picks) != 1) "s" else ""
+      " on ", nrow(picks), " pick", if (nrow(picks) != 1) "s" else "",
+      " (all graded games) | ", sprintf("%+.2f", units), " units, ROI ", sprintf("%+.1f%%", 100 * roi),
+      if (is.finite(avg_ev)) paste0(" | avg. predicted EV ", sprintf("%+.1f%%", 100 * avg_ev)) else ""
     )
 
     tags$p(tags$b("Record: "), record_text)
