@@ -49,6 +49,42 @@ load_history_v2 <- function(start_date = as.Date("2025-10-01"), refresh = TRUE, 
   load_game_cache()
 }
 
+# Add games completed since a saved history (e.g. the bundled snapshot) without
+# re-downloading the whole season: only the new games' play-by-play is fetched.
+top_up_history <- function(hist, verbose = TRUE) {
+  dir.create(NHL_CACHE_DIR, recursive = TRUE, showWarnings = FALSE)
+  from <- max(hist$meta$date) - 3
+  sched <- nhl_schedule_range(from, Sys.Date() - 1)
+  ids <- setdiff(sched$game_id[sched$state %in% c("OFF", "FINAL")], as.character(hist$meta$game_id))
+  if (!length(ids)) return(hist)
+  update_game_cache(ids, verbose = verbose)
+  new <- load_game_cache(ids)
+  out <- hist
+  for (nm in intersect(names(hist), names(new))) out[[nm]] <- dplyr::bind_rows(hist[[nm]], new[[nm]])
+  out$goalie_names <- dplyr::distinct(out$goalie_names, goalie_id, .keep_all = TRUE)
+  out
+}
+
+# Pre-fitted model + history bundled with the app (built by tools/build_snapshot.R),
+# so a fresh server can start without downloading a season of play-by-play.
+MODEL_SNAPSHOT_PATH <- file.path("snapshot", "model_v3.rds")
+MODEL_REFRESH_PATH <- file.path("cache", "model_refresh.rds")
+
+# Refit in a separate R process so the app can answer requests meanwhile
+# (Posit Connect gives the app 60 s to start). The result lands in
+# MODEL_REFRESH_PATH; poll_model_refresh() picks it up.
+start_model_refresh <- function() {
+  dir.create("cache", showWarnings = FALSE)
+  unlink(MODEL_REFRESH_PATH)
+  rscript <- file.path(R.home("bin"), if (.Platform$OS.type == "windows") "Rscript.exe" else "Rscript")
+  Sys.setenv(R_LIBS = paste(.libPaths(), collapse = .Platform$path.sep))
+  log <- file.path("cache", "model_refresh.log")
+  tryCatch({
+    system2(rscript, "tools/refresh_model.R", wait = FALSE, stdout = log, stderr = log)
+    TRUE
+  }, error = function(e) { cat("MODEL: background refresh failed to start:", conditionMessage(e), "\n"); FALSE })
+}
+
 # Live fit used by the app: model v3.
 fit_live <- function(hist, as_of = Sys.Date()) fit_v3(hist, as_of)
 

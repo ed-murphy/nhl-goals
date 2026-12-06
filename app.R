@@ -41,6 +41,22 @@ get_espn_scoreboard <- function(date) {
   jsonlite::fromJSON(content(res, "text", encoding = "UTF-8"), flatten = FALSE)
 }
 
+# Many scoreboards at once (concurrent downloads), keyed by date. Dates whose
+# download fails are fetched one at a time with get_espn_scoreboard().
+get_espn_scoreboards <- function(dates) {
+  urls <- paste0("https://site.api.espn.com/apis/site/v2/sports/hockey/nhl/scoreboard?dates=", dates)
+  dir <- tempfile("espn_sb_"); dir.create(dir)
+  on.exit(unlink(dir, recursive = TRUE))
+  dest <- file.path(dir, paste0(dates, ".json"))
+  dl <- tryCatch(curl::multi_download(urls, dest, progress = FALSE), error = function(e) NULL)
+  out <- lapply(seq_along(dates), function(i) {
+    ok <- !is.null(dl) && isTRUE(dl$success[i]) && isTRUE(dl$status_code[i] == 200) && file.exists(dest[i])
+    if (ok) tryCatch(jsonlite::fromJSON(dest[i], flatten = FALSE), error = function(e) NULL) else NULL
+  })
+  names(out) <- dates
+  out
+}
+
 parse_espn_datetime <- function(x) {
   if (is.null(x) || length(x) == 0 || is.na(x[[1]]) || x[[1]] == "") {
     return(as.POSIXct(NA))
@@ -284,9 +300,10 @@ get_nhl_data_for_dates <- function(dates) {
     stop("Input 'dates' must be a vector of dates in 'YYYYMMDD' character format.")
   }
 
+  prefetched <- get_espn_scoreboards(dates)
   all_games_list <- purrr::map(dates, function(date) {
-    message(paste("Fetching data for:", date))
-    js <- tryCatch(
+    js <- prefetched[[date]]
+    if (is.null(js)) js <- tryCatch(
       get_espn_scoreboard(date),
       error = function(e) {
         suppressWarnings(message(paste("Error fetching data for", date, ":", conditionMessage(e))))
@@ -885,10 +902,38 @@ if (is.null(UPCOMING_SCHEDULE) || nrow(UPCOMING_SCHEDULE) == 0) {
   cat(paste("CACHING: Successfully cached", nrow(UPCOMING_SCHEDULE), "upcoming games.\n"))
 }
 
-cat("MODEL: Loading play-by-play history (cached under cache/nhl)...\n")
-V2_HIST <- load_history_v2()
-V2_FIT <- fit_live(V2_HIST)
-cat(paste("MODEL v3: Fit on", nrow(V2_HIST$meta), "games.\n"))
+if (file.exists(MODEL_SNAPSHOT_PATH)) {
+  # Start from the bundled snapshot (seconds), then refit with the latest games
+  # in a background process and swap the new model in when it is ready.
+  MODEL_SNAPSHOT <- readRDS(MODEL_SNAPSHOT_PATH)
+  V2_HIST <- MODEL_SNAPSHOT$hist
+  V2_FIT <- MODEL_SNAPSHOT$fit
+  rm(MODEL_SNAPSHOT)
+  cat(paste("MODEL v3: Loaded snapshot fit as of", V2_FIT$as_of, "on", nrow(V2_HIST$meta), "games.\n"))
+  if (V2_FIT$as_of < Sys.Date() && start_model_refresh()) {
+    cat("MODEL: Refitting with the latest games in the background...\n")
+    poll_model_refresh <- function(tries = 0) {
+      if (tries > 90) { cat("MODEL: background refresh gave up; see cache/model_refresh.log
+"); return(invisible()) }
+      if (file.exists(MODEL_REFRESH_PATH)) {
+        res <- tryCatch(readRDS(MODEL_REFRESH_PATH), error = function(e) NULL)
+        if (!is.null(res)) {
+          V2_HIST <<- res$hist
+          V2_FIT <<- res$fit
+          cat(paste("MODEL v3: Refreshed fit as of", V2_FIT$as_of, "on", nrow(V2_HIST$meta), "games.\n"))
+          return(invisible())
+        }
+      }
+      later::later(function() poll_model_refresh(tries + 1), 10)
+    }
+    later::later(poll_model_refresh, 10)
+  }
+} else {
+  cat("MODEL: Loading play-by-play history (cached under cache/nhl)...\n")
+  V2_HIST <- load_history_v2()
+  V2_FIT <- fit_live(V2_HIST)
+  cat(paste("MODEL v3: Fit on", nrow(V2_HIST$meta), "games.\n"))
+}
 
 CACHED_UNTIL <- format(END_DATE, "%B %d, %Y")
 SCHEDULE_CARD_CHOICES <- build_schedule_card_choices(UPCOMING_SCHEDULE)

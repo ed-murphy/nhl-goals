@@ -35,6 +35,18 @@ Code lives in `R/`:
 - `slate.R`: per-game and full-slate predictions with EV
 - `app_v2_helpers.R`: glue used by `app.R`
 
+## Deploying (Posit Connect)
+
+Connect gives the app 60 seconds to start, but downloading a season of play-by-play and fitting
+takes about 2 minutes. So the app starts from `snapshot/model_v3.rds` (pre-fitted model plus
+history, ~2 MB, committed), then fetches only the games played since the snapshot and refits in a
+background R process (`tools/refresh_model.R`), swapping the new model in after about 30-60
+seconds. Rebuild the snapshot now and then so the background top-up stays small:
+
+```
+Rscript tools/build_snapshot.R
+```
+
 ## Backtesting
 
 ```
