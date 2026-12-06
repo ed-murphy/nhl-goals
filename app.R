@@ -1417,6 +1417,15 @@ log_upcoming_predictions(UPCOMING_SCHEDULE, CACHED_HISTORICAL_DATA)
 # PART 4: SHINY APPLICATION UI AND SERVER
 # ======================================================================
 
+# The README tab shows README.md exactly as written (how the model works, in plain language).
+README_HTML <- if (file.exists("README.md")) {
+  HTML(commonmark::markdown_html(paste(readLines("README.md", encoding = "UTF-8", warn = FALSE), collapse = "
+"),
+                                 extensions = TRUE))
+} else {
+  p("README.md not found.")
+}
+
 ui <- fluidPage(
   tags$head(
     tags$style(HTML("
@@ -1489,6 +1498,9 @@ ui <- fluidPage(
           p("Predictions are stored as you use the app and compared against actual results once games complete."),
           uiOutput("history_record"),
           tableOutput("history_table")
+        ),
+        tabPanel("README",
+          div(style = "max-width: 820px; padding-top: 10px;", README_HTML)
         )
       )
     )
