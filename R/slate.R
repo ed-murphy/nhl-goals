@@ -35,6 +35,9 @@ blend_prob <- function(p_model, p_mkt, blend = V2_BLEND) {
 # Load (and top up) history. Returns the cached play-by-play summaries.
 load_history_v2 <- function(start_date = as.Date("2025-10-01"), refresh = TRUE, verbose = TRUE) {
   if (refresh) {
+    # A fresh deployment has no cache/ folder (it is gitignored), and saveRDS
+    # does not create directories.
+    dir.create(NHL_CACHE_DIR, recursive = TRUE, showWarnings = FALSE)
     sched_path <- file.path(NHL_CACHE_DIR, "schedule_hist.rds")
     old <- if (file.exists(sched_path)) readRDS(sched_path) else data.frame()
     from <- if (nrow(old)) max(old$date[old$state %in% c("OFF", "FINAL")]) - 3 else start_date
